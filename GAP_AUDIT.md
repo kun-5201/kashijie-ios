@@ -18,18 +18,16 @@
   `ksjhk.com`、`mm.ksjhaoka.com`（`ksjhk.com/pages/agent_login` 打开后
   跳到 `mm.ksjhaoka.com`）。官网的代理注册与号卡办理入口指向
   `ym.kashijiehaoka.cn`（带邀请码 `s=gs0MRQQd66146`）。
-- **关键限制——接口至今一个没看到**：代理系统域名从云端和本机全部
-  连接重置/超时，只有用户手机浏览器能打开。公共 DNS（8.8.8.8、1.1.1.1）
-  对 `am.ksjhaoka.com`、`ksjhk.com` 返回空答案，本地解析落到
-  198.18.0.0/15（保留的基准测试段、不可路由，典型 sinkhole/假解析）。
-  公开代理（jina、allorigins、codetabs）超时或被限。archive.org 上
-  `am`/`mm`/`ym2.ksjhaoka.com`、`kashijiehaoka.cn` 无快照；搜索引擎对
-  代理子域名零收录；urlscan.io 近 30 天零扫描记录。这套 H5 基本没有
-  被公开爬虫抓到过，**手机浏览器探查是唯一可靠路径**。
-- 登录后页面结构已摸清（§3，17 个页面/入口），但**接口地址、JS 文件名、
-  响应格式、登录失效码、token 的 localStorage 键名全部未知**（§5）。
-  App v1.0.0 是原生脚手架：4 个 tab 与全部二级页面的结构都在，
-  数据区诚实标注“接口待接入”，不编假数据（SPEC_DETAILS.md §0）。
+- **2026-12-07 v1.0.1 更新——响应字段已从 bundle 挖出并接入**：
+  从主 bundle 与 55 个动态分块的 Vue 模板/渲染函数静态挖出响应字段名，
+  详见 `site/FIELDS_MINED_2026-12-07.md`（每个字段都记了来源分块 + 代码片段）。
+  首页、产品列表、订单、佣金明细、近期收入、提现、推广、代理、店铺、
+  分享、招募、商品详情已全部接真实接口（v1.0.1）；仍未知项见 §5（已缩减）。
+  注意：字段是静态分析所得，未经登录后实测逐项验证，字段缺失时 App
+  显示“—”或留空，不编数据。
+- 登录后页面结构已摸清（§3，17 个页面/入口），~~但**接口地址、JS 文件名、
+  响应格式、登录失效码、token 的 localStorage 键名全部未知**（§5）~~接口地址、
+  JS 文件名、响应格式、登录失效码、token 键名已全部确认（§5 已更新）。
 - **排除项**：GitHub 组织 `ksjhk` 的卡世界开放平台
   （`www.kashijie.com/open-api`，卡券/酒店/电影票，app_key + timestamp + MD5
   签名，接口 `/v1/goods`、`/v1/order/create` 等）与号卡代理系统无关——
@@ -45,22 +43,48 @@
 - 关于页「卡世界 App 安装」的链接指向正在由浏览器任务确认，未确认前
   不写、不猜。
 
-## 1. 通信约定
+## 1. 通信约定（2026-12-07 已确认，见 API_HUNT_2026-12-07.md）
 
-- **未知**。接口地址、方法、参数、鉴权方式、响应信封格式、登录失效码、
-  超时时间，全部未知（§5 第 1–3 条）。App 代码里不写任何推测的接口地址；
-  通用请求层（`KsAPI.get` / `postForm`）只在接口确认后接方法。
-- 同源推测不写进代码：趣好推是同源 axios，但卡世界是否同源未知，
-  等手机浏览器抓到第一个请求再定。
-- 登录态：uni-app H5 登录后存在 localStorage 里，但键名未知。
-  App 登录时全量枚举 localStorage 键（见 SPEC_DETAILS.md §1），
-  不猜键名。
+- Base URL：`https://am.ksjhaoka.com`（与登录页同源），接口路径 `api/...`。
+  域名按 hostname 选配置，见报告 §1。
+- 请求：HTTPS + `Content-Type: application/json`，超时 60s；每次请求加
+  `timestamp`（Unix 秒）；除 `api/admin/bank/check` 外，参数经 RSA 公钥
+  （4096 bit，JSEncrypt，PKCS#1 v1.5）加密成 `sign` 发送；GET 放 query，
+  POST 放 JSON body。
+- 鉴权：`Authorization: Bearer <token>`；token 存 `token` 键（uni storage）。
+- 响应包络：`{"code":0,"message":"...","data":{...}}`；`code==0` 成功；
+  **登录失效码 `10` 与 `12`**（10 已实测：`{"code":10,"message":"登录失效，
+  请重新登录"}`；12 仅见于 JS 拦截器）；`code==2` 验证码错。
+- 登录校验：调 `POST api/admin/info`（无参数），`code==0` 即登录有效。
+  登录态键名已确认，不再用站内页信号占位。
 
 ## 2. 接口总表
 
-| 接口 | 方法 | 参数 | 用途 / 备注 |
+完整表（143 条，方法 + 是否需登录 + 参数名）见
+`site/API_HUNT_2026-12-07.md` §6–§7。重点接口速览：
+
+| 接口 | 方法 | 参数 | 用途 |
 |---|---|---|---|
-| （全部未知） | 未知 | 未知 | 登录、用户信息、产品列表、订单、佣金、提现、店铺、邀请等全部接口均未知，待手机浏览器探查（§5 清单） |
+| `api/admin/captcha` | POST | — | 图形验证码 → `data:{key, img}` |
+| `api/admin/login` | POST | `{captcha, key, login_type, name/password \| mobile}` | 登录 → `data.token` |
+| `api/admin/info` | POST | — | 用户信息（登录校验用） |
+| `api/admin/index/app` | POST | `{}` | 首页数据 |
+| `api/admin/index/goods` | POST | `{current, size, status, ...}` | 产品列表（号卡） |
+| `api/admin/app/data` | POST | — | 佣金三数 |
+| `api/admin/brokerage/index` | GET | `{size, current, status, period, keyword}` | 佣金明细 |
+| `api/admin/index` | POST | `{kind:"haoka"}` | 近期收入统计 |
+| `api/admin/index/dashboard` | POST | `{kind}` / `{select_time, kind}` | 近期收入列表 |
+| `api/admin/order` | GET | `{current, size, keyword, status, source, is_activate, goods_id, is_mobile}` | 订单列表 |
+| `api/admin/show/order` | POST | `{id}` | 订单详情 |
+| `api/admin/withdraw/add` | POST | `{amount, bank_id}` | 提现 |
+| `api/admin/withdraw/user` | GET | `{size, current, status}` | 提现记录 |
+| `api/admin/withdraw/index` | GET | `{size, current, status}` | 代理提现审核列表 |
+| `api/admin/bank/user` | POST | `[]` | 提现账户 + 余额 |
+| `api/admin/store/show` | POST | `{}` | 我的店铺 |
+| `api/admin/adminUser` | GET/POST | `{current, size, keyword}` / `{nick_name, brokerage:10, status:1}` | 代理列表 / 新增代理 |
+| `api/admin/getGoods/details` | POST | `{id}` | 商品详情 |
+| `api/admin/notice/new/list` | POST | — | 通知 |
+| `api/admin/store_kss_mobile/income_calendar` | GET | `{mode:"day"\|"month"}` | 收益日历 |
 
 ## 3. 逐页功能清单（17 个页面/入口，登录实测）
 
@@ -157,37 +181,40 @@
 | 底部导航 | 4 个：首页 / 推广 / 收入 / 我的 |
 | 快捷入口 | 8 个（见 3.2） |
 
-## 5. 未确认项（需手机浏览器探查，不编数）
+## 5. 未确认项（2026-12-07 v1.0.1 更新）
 
-探查清单（只记地址与字段名，不发 token 值本身）：
+响应字段名已从 bundle 静态挖出并接入（`site/FIELDS_MINED_2026-12-07.md`）。
+以下仍未知，需登录后实测逐项验证，不编数：
 
-1. **登录接口**：登录页点「立即登录」前后，Network 面板第一个非静态
-   资源请求的 URL、方法、参数名；登录后 localStorage 的键名（只记键名）。
-2. **用户信息接口**：首页加载收益数字时发出的请求 URL 与响应字段名。
-3. **产品列表接口**：首页产品区、推广页 `?i=0/1/2` 各抓一个请求 URL。
-4. **订单接口**：`/pages/order/index` 订单列表请求 URL 与字段名。
-5. **佣金接口**：`/pages/capital/brokerage` 与 `/pages/capital/dashboard`
-   各抓一个请求 URL。
-6. **关于页 App 安装链接**：`/pages/about` 里「卡世界 App 安装」的指向
-   （浏览器任务探查中）。
-7. **JS 文件名**：登录页与各页加载的 `.js` 文件名（重点是 `static/js/` 下）。
-8. **AI 助理外链**：`ym2.ksjhaoka.com/kf7x2q.html` 打开后的最终 URL。
-9. **请求头**：各请求头里鉴权字段名（`token` / `Authorization` 等，
-   只记字段名）。
-10. **响应信封格式**：任一接口响应的顶层字段名（`code` / `msg` / `data`
-    是否如此）、登录失效码数值。
-11. **店铺前台**：`xm.ksjhaoka.com`、`ym2.ksjhaoka.com`、`vip.ksjhaoka.com`
-    各记地址栏 URL 与 JS 文件名。
-12. **其余未确认**：通知内容与接口；提现上下限与到账时间；商品字段与
-    卡券调价规则；邀请链接格式与佣金差可调范围；修改密码/更换手机号/
-    注销的接口；隐私协议与使用手册内容；社群入口。
+1. **静态挖出的字段未经登录后实测验证**：`index/app` 除三数外的字段、
+   `index/goods` 商品项除已列外的字段、`brokerage/index` pagination 除 pages
+   外的字段、订单列表项金额类字段、`order/show` 金额/佣金/支付方式、
+   `getGoods/details` 除 id/poster 外的字段、`kss.orderList` data.counts 内部字段、
+   dashboard 图表 series 内字段（按 qiun 图表库常规形状理解，未逐字段确认）、
+   `user.info`、`bank/user` 除已列外的字段。
+2. **`kind` 的全部取值**：默认 `"haoka"`；卡券/其他 tab 的取值未在 JS 里直接出现。
+3. **`kss/goods/index` code 18 的触发条件**（缺哪个参数）。
+4. **`code 12` 的服务端文案**（仅 JS 拦截器提到，未实测）；`code 2` 之外的登录错误码。
+5. **部分接口参数名**：`getUserTree`、`profileSummary`、`editPassWord`
+   （修改密码）、`editMobile`（更换手机号）、`getRegion`、`getHotList`、
+   `supplyData`、`kss.orderPlace` 等（URL 与方法已知，页面分块里未出现调用处）。
+   因此 v1.0.1 里修改密码、更换手机号、注销账号暂不提供提交流程，
+   页面上诚实标注“接口参数未确认，请在站内页办理”。
+6. **关于页 App 安装链接**：`/pages/about` 里「卡世界 App 安装」的指向（待确认）。
+7. **AI 助理外链**：`ym2.ksjhaoka.com/kf7x2q.html` 打开后的最终 URL。
+8. **其余未确认**：提现上下限与到账时间（接口已知，规则待实测）；商品字段与
+   卡券调价规则；隐私协议与使用手册内容；社群入口。
+9. **v1.0.1 明确不做的流程**：绑定新提现账户（要身份证正反面照片 + 预留手机号 +
+   图形验证码 + 人脸核验）；店铺装修（模板字段未确认）；收货城市筛选
+   （城市列表接口参数未确认）。以上页面只展示已确认的部分，不编流程。
 
-## 6. 原生 App 复刻最难的 3 个点
+## 6. 原生 App 复刻最难的 3 个点（2026-12-07 更新）
 
-1. **接口全未知**：登录后的全部数据接口都没看到，v1.0.0 只能做结构脚手架；
-   每一处数据接入都依赖手机浏览器抓包，抓一个接一个，不能批量编。
-2. **登录态键名未知**：token 的 localStorage 键名、鉴权头字段名、登录失效码
-   全未知，登录校验暂用站内页信号（离开登录页 + localStorage 有值），
-   接口确认后必须改成用户信息接口校验（调用点已留好，见 SPEC §1）。
-3. **网络不可达**：代理系统域名云端与本机都解析不到、连不上，App 侧无法
-   复现请求；所有验证只能等用户真机联网实测，云端 CI 只能验编译与打包。
+1. **响应字段名仍未知**：接口地址、方法、参数已全部确认，但各接口返回的
+   `data` 字段名须登录后调一次才知道；App 接入时先按接口表接方法，
+   字段映射等登录后实测再定，不能批量编。
+2. **登录态已解决**：token 键名 `token`、鉴权头 `Authorization: Bearer`、
+   登录失效码 `10`/`12`、校验接口 `api/admin/info` 全部确认；
+   登录校验改成用户信息接口校验（调用点已留好，见 SPEC §1）。
+3. **网络已打通**：上海腾讯云服务器 SOCKS5 隧道可用（`127.0.0.1:1080`），
+   云端可经隧道复现请求；App 侧验证仍须用户真机联网实测，云端 CI 只验编译与打包。

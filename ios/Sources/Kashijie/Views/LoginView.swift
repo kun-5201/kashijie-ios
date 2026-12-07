@@ -1,156 +1,235 @@
 import SwiftUI
-import WebKit
+import UIKit
 
-// MARK: - 登录页（站内页 WKWebView）
+// MARK: - 登录页（原生登录，真实接口）
 //
-// 依据：GAP_AUDIT.md §3.1、§7。
-// - 登录页 https://am.ksjhaoka.com/pages/agent_login，标题「卡世界系统」；
-//   账号登录（账号或手机号 + 密码 + 图形验证码）或短信登录，
-//   默认账号登录；页上无注册入口、无底部导航。
-// - 初次加载约 15–20 秒空白/转圈：加载慢是站方本身的情况，App 不因此
-//   报错，只显示“正在加载”并等它。
-// - 原生登录不做：卡世界的登录接口地址未知，没法像趣好推 v1.0.0 那样
-//   先试原生登录；直接走趣好推 v1.0.4 以后的做法——登录这一步用
-//   WKWebView 打开站方自己的登录页，站方自己的 JS 在里面取图形验证码、
-//   发短信、提交；App 只从 localStorage 读登录态，登上后其余全部功能
-//   仍是原生界面，不是套壳。
-//
-// 校验（趣好推 v1.0.9 修闪屏的教训）：读到登录态先校验，通过才进首页；
-// 登录失效就清掉旧登录态留在登录页；网络错误不清除、等下一轮。
-// 卡世界 v1.0.0 的用户信息接口地址未知，所以校验暂用站内页信号
-// （见 KsAPI.validateSession）：站内页离开登录页 + localStorage 里
-// 有非空登录态值，两者都满足才算登录成功。接口一确认，校验改成
-// 先调用户信息接口（调用点在 KsAPI.validateSession，不用改这里）。
+// 依据：`site/API_HUNT_2026-12-07.md` §5 + `site/FIELDS_MINED_2026-12-07.md`。
+// - 先调 `POST api/admin/captcha` 取 {key, img} 显示图形验证码，点图刷新；
+// - 账号登录提交 {captcha, key, login_type:"account", name, password}；
+// - 短信登录提交 {captcha, key, login_type:"mobile", mobile}，
+//   短信码调 `POST api/admin/mobile/captcha` {mobile}；
+// - 成功返回 data:{token, is_tips, is_newtong}，存 token 后调
+//   `POST api/admin/info` 取用户信息，跳首页；
+// - code==2 是验证码错误，刷新图形验证码。
+// - 忘记密码接口参数未确认（见 FIELDS_MINED 末节），点“忘记密码”
+//   打开站方登录页处理，不编参数。
 @MainActor
 struct LoginView: View {
     @EnvironmentObject var appState: AppState
-    @StateObject private var webViewBox = WebViewBox()
-    @State private var didSucceed = false
-    @State private var webKey = UUID()
-    @State private var isLoadingPage = true
+    @State private var mode = 0 // 0 账号登录，1 短信登录
+    @State private var name = ""
+    @State private var password = ""
+    @State private var mobile = ""
+    @State private var smsCode = ""
+    @State private var captchaInput = ""
+    @State private var captchaKey = ""
+    @State private var captchaImage: UIImage?
+    @State private var isBusy = false
+    @State private var isSendingSms = false
+    @State private var smsCountdown = 0
+    @State private var smsTimer: Timer?
 
     var body: some View {
-        VStack(spacing: 0) {
-            Text("登录使用站方原页，验证码在页内完成；登录成功后自动回到 App，其余功能均为原生界面。")
-                .font(.footnote)
-                .foregroundColor(.secondary)
-                .padding(.horizontal)
-                .padding(.vertical, 8)
-            ZStack {
-                KashijieSiteWebView(url: KsAPI.loginPageURL, box: webViewBox, isLoadingPage: $isLoadingPage)
-                    .id(webKey)
-                if isLoadingPage {
-                    VStack(spacing: 12) {
-                        ProgressView()
-                        Text("正在加载登录页，请稍候…")
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                        Text("首次加载约 15–20 秒是站方本身的速度")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("欢迎进入卡世界")
+                        .font(.largeTitle)
+                        .fontWeight(.bold)
+                    Text("卡世界 — 号卡推广平台")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
+                .padding(.top, 32)
+
+                Picker("登录方式", selection: $mode) {
+                    Text("账号登录").tag(0)
+                    Text("短信登录").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: mode) { _ in
+                    captchaInput = ""
+                    Task { await loadCaptcha() }
+                }
+
+                if mode == 0 {
+                    TextField("请输入账号或手机号", text: $name)
+                        .textFieldStyle(.roundedBorder)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .keyboardType(.default)
+                    SecureField("请输入密码", text: $password)
+                        .textFieldStyle(.roundedBorder)
+                } else {
+                    TextField("请输入手机号", text: $mobile)
+                        .textFieldStyle(.roundedBorder)
+                        .keyboardType(.numberPad)
+                    HStack(spacing: 12) {
+                        TextField("请输入短信验证码", text: $smsCode)
+                            .textFieldStyle(.roundedBorder)
+                            .keyboardType(.numberPad)
+                        Button(smsCountdown > 0 ? "\(smsCountdown)秒" : "获取验证码") {
+                            Task { await sendSmsCode() }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isSendingSms || smsCountdown > 0 || mobile.isEmpty)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(.systemBackground))
+                }
+
+                // 图形验证码只在账号登录时显示（站方登录页逻辑）：
+                // 账号模式输入框绑 form.captcha（图形验证码）+ 点图刷新；
+                // 短信模式输入框同样绑 form.captcha，但装的是 6 位短信码，
+                // 旁边是“获取验证码”按钮，没有图形验证码图。
+                // 两种模式提交时都带 key（页面加载时调 captcha 取到的 key）。
+                if mode == 0 {
+                    HStack(spacing: 12) {
+                        TextField("请输入验证码", text: $captchaInput)
+                            .textFieldStyle(.roundedBorder)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        Button {
+                            Task { await loadCaptcha() }
+                        } label: {
+                            if let captchaImage {
+                                Image(uiImage: captchaImage)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 110, height: 44)
+                                    .background(Color(.secondarySystemBackground))
+                                    .cornerRadius(6)
+                            } else {
+                                Text("点此刷新")
+                                    .font(.footnote)
+                                    .frame(width: 110, height: 44)
+                                    .background(Color(.secondarySystemBackground))
+                                    .cornerRadius(6)
+                            }
+                        }
+                    }
+                }
+
+                SubmitButton(title: "立即登录", isBusy: isBusy) {
+                    Task { await submit() }
+                }
+
+                HStack {
+                    Spacer()
+                    Link("忘记密码", destination: KsAPI.loginPageURL)
+                        .font(.footnote)
+                }
+
+                if let error = appState.sessionCheckError {
+                    ErrorStateView(message: error) {
+                        Task { await appState.validateStoredSession() }
+                    }
                 }
             }
-            HStack {
-                Button("回到登录页") { isLoadingPage = true; webKey = UUID() }
-                Spacer()
-                Button("刷新") { isLoadingPage = true; webKey = UUID() }
-            }
-            .font(.footnote)
-            .padding(.horizontal)
-            .padding(.vertical, 6)
+            .padding()
         }
         .navigationTitle("登录")
         .navigationBarTitleDisplayMode(.inline)
-        .task {
-            while !Task.isCancelled, !didSucceed {
-                if await checkLoginFromWebView() { break }
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+        .task { await loadCaptcha() }
+        .onDisappear { smsTimer?.invalidate() }
+    }
+
+    // MARK: - 接口
+
+    private func loadCaptcha() async {
+        do {
+            let data = try await KsAPI.captcha()
+            captchaKey = anyString(data["key"]) ?? ""
+            if let img = anyString(data["img"]),
+               let comma = img.firstIndex(of: ","),
+               let imageData = Data(base64Encoded: String(img[img.index(after: comma)...])) {
+                captchaImage = UIImage(data: imageData)
+            } else {
+                captchaImage = nil
+            }
+        } catch {
+            appState.toast(error.localizedDescription)
+        }
+    }
+
+    private func sendSmsCode() async {
+        guard !mobile.isEmpty else {
+            appState.toast("请先输入手机号")
+            return
+        }
+        isSendingSms = true
+        defer { isSendingSms = false }
+        do {
+            try await KsAPI.mobileCaptcha(mobile: mobile)
+            appState.toast("验证码已发送")
+            startSmsCountdown()
+        } catch {
+            appState.toast(error.localizedDescription)
+        }
+    }
+
+    private func startSmsCountdown() {
+        smsCountdown = 60
+        smsTimer?.invalidate()
+        smsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            Task { @MainActor in
+                if smsCountdown > 0 {
+                    smsCountdown -= 1
+                } else {
+                    smsTimer?.invalidate()
+                }
             }
         }
     }
 
-    /// 每 2 秒从 WebView 里取一次登录信号：
-    /// 1. 当前地址是否离开了 /pages/agent_login；
-    /// 2. localStorage 枚举（键名未知，全量枚举，不猜键名）。
-    /// 两者都满足才算登录成功。
-    private func checkLoginFromWebView() async -> Bool {
-        guard !didSucceed, let webView = webViewBox.webView else { return false }
-        let currentURL = webView.url?.absoluteString ?? ""
-        guard !currentURL.contains("agent_login") else { return false }
-        let snapshotJSON: String? = await withCheckedContinuation { continuation in
-            webView.evaluateJavaScript(
-                "(() => { const o={}; for (let i=0;i<localStorage.length;i++){const k=localStorage.key(i); try{o[k]=localStorage.getItem(k)||'';}catch(e){}} return JSON.stringify(o); })()"
-            ) { result, _ in
-                continuation.resume(returning: result as? String)
+    private func submit() async {
+        if mode == 0 {
+            guard !captchaInput.isEmpty else {
+                appState.toast("请输入图形验证码")
+                return
             }
         }
-        guard let snapshotJSON,
-              let data = snapshotJSON.data(using: .utf8),
-              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return false }
-        var values: [String: String] = [:]
-        for (key, value) in raw {
-            if let s = anyString(value) { values[key] = s }
+        if mode == 0 {
+            guard !name.isEmpty, !password.isEmpty else {
+                appState.toast("请输入账号和密码")
+                return
+            }
+        } else {
+            guard !mobile.isEmpty, !smsCode.isEmpty else {
+                appState.toast("请输入手机号和短信验证码")
+                return
+            }
         }
-        let snapshot = LocalStorageSnapshot(values: values)
-        let ok = await KsAPI.validateSession(leftLoginPage: true, storedAuthValue: snapshot.anyNonEmptyValue)
-        guard ok else { return false }
-        didSucceed = true
-        _ = appState.auth.applyLoginSnapshot(snapshot)
-        return true
-    }
-}
-
-/// 持有 WKWebView 的盒子：UIViewRepresentable 的 makeUIView 里把建好的
-/// WebView 交出来，供 SwiftUI 侧的 localStorage 轮询用。
-private final class WebViewBox: ObservableObject {
-    var webView: WKWebView?
-}
-
-/// 站方登录页的 WKWebView（系统浏览器内核，默认手机 UA）：
-/// 站方自己的登录流程（账号/短信/图形验证码、忘记密码）全程在里面跑，
-/// App 不插手，只读 localStorage。
-private struct KashijieSiteWebView: UIViewRepresentable {
-    let url: URL
-    let box: WebViewBox
-    @Binding var isLoadingPage: Bool
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(isLoadingPage: $isLoadingPage)
-    }
-
-    func makeUIView(context: Context) -> WKWebView {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.navigationDelegate = context.coordinator
-        box.webView = webView
-        webView.load(URLRequest(url: url))
-        return webView
-    }
-
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
-
-    final class Coordinator: NSObject, WKNavigationDelegate {
-        var isLoadingPage: Binding<Bool>
-
-        init(isLoadingPage: Binding<Bool>) {
-            self.isLoadingPage = isLoadingPage
-        }
-
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            isLoadingPage.wrappedValue = false
-        }
-
-        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            isLoadingPage.wrappedValue = false
-        }
-
-        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            isLoadingPage.wrappedValue = false
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let data: [String: Any]
+            if mode == 0 {
+                data = try await KsAPI.loginAccount(name: name, password: password, captcha: captchaInput, key: captchaKey)
+            } else {
+                // 短信登录（站方登录页 submit 逻辑一字不差）：
+                // 提交 {captcha, key, login_type:"mobile", mobile}，
+                // 其中 captcha 装的是 6 位短信码（输入框绑的同一个 form.captcha），
+                // key 是页面加载时调 captcha 取到的图形验证码 key。
+                data = try await KsAPI.loginMobile(mobile: mobile, captcha: smsCode, key: captchaKey)
+            }
+            guard let token = anyString(data["token"]), !token.isEmpty else {
+                appState.toast("登录返回缺少 token")
+                return
+            }
+            let info = try await KsAPI.userInfo()
+            appState.auth.applyLogin(
+                token: token,
+                userInfo: info,
+                isTips: anyString(data["is_tips"]),
+                isNewtong: anyString(data["is_newtong"])
+            )
+            appState.markSessionValid()
+        } catch {
+            // code==2 是验证码错误：刷新图形验证码（站方登录页逻辑）。
+            if case APIError.serverErrorCode(2, _) = error {
+                captchaInput = ""
+                await loadCaptcha()
+            }
+            appState.toast(error.localizedDescription)
         }
     }
 }

@@ -7,6 +7,12 @@ import Combine
 final class AppState: ObservableObject {
     @Published var auth = AuthStore()
     @Published var toastMessage: String?
+    /// 已存 token 的校验结果：nil = 还没校验完（启动时），
+    /// true = 校验通过进首页，false = 无 token 或已失效，留在登录页。
+    /// 网络错误时保持 nil（token 保留，等下一轮重试，不清登录态）。
+    @Published var sessionValid: Bool?
+    /// 校验时的网络错误文案（nil 时不显示，登录页给重试按钮）。
+    @Published var sessionCheckError: String?
 
     private var cancellables = Set<AnyCancellable>()
     private var sessionObserver: NSObjectProtocol?
@@ -26,6 +32,13 @@ final class AppState: ObservableObject {
                 self?.handleSessionExpired()
             }
         }
+        // 启动时有已存 token 就先校验（趣好推 v1.0.9 的教训）：
+        // 通过才进首页，失效就清掉留在登录页，网络错误保留 token 等重试。
+        if auth.isLoggedIn {
+            Task { await validateStoredSession() }
+        } else {
+            sessionValid = false
+        }
     }
 
     deinit {
@@ -40,15 +53,42 @@ final class AppState: ObservableObject {
         toastMessage = message
     }
 
+    // MARK: - 会话校验
+
+    /// 校验已存 token（调 `POST api/admin/info`）。
+    func validateStoredSession() async {
+        sessionCheckError = nil
+        switch await KsAPI.validateSession() {
+        case .valid:
+            sessionValid = true
+        case .expired:
+            auth.clearStaleSession()
+            sessionValid = false
+        case .networkError:
+            // 网络错误不清除 token，等下一轮；sessionValid 保持 nil，
+            // 登录页显示重试。
+            sessionCheckError = "网络请求失败，请检查网络后重试"
+            sessionValid = nil
+        }
+    }
+
+    /// 登录成功后调用：校验已通过，直接进首页。
+    func markSessionValid() {
+        sessionCheckError = nil
+        sessionValid = true
+    }
+
     // MARK: - 登录失效
 
     func handleSessionExpired() {
         auth.logout()
+        sessionValid = false
         toast("登录失效，请重新登录")
     }
 
     func logout() async {
-        _ = try? await KsAPI.logout()
+        await KsAPI.logout()
         auth.logout()
+        sessionValid = false
     }
 }
