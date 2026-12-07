@@ -188,7 +188,7 @@ struct OrdersView: View {
     }
 
     private func orderParams() -> [String: Any] {
-        var params: [String: Any] = [
+        let params: [String: Any] = [
             "current": current, "size": 10, "keyword": searchText,
             "status": statusFilter, "source": sourceFilter,
             "is_activate": activateFilter, "goods_id": "", "is_mobile": true,
@@ -639,7 +639,7 @@ struct WithdrawView: View {
                                     Text(account.typeText)
                                         .font(.subheadline)
                                         .fontWeight(.medium)
-                                    Text(account.bankText)
+                                    Text(account.bankText ?? "—")
                                         .font(.footnote)
                                         .foregroundColor(.secondary)
                                 }
@@ -791,7 +791,7 @@ struct WithdrawAccountView: View {
                         Text(account.typeText)
                             .font(.subheadline)
                             .fontWeight(.medium)
-                        Text(account.bankText)
+                        Text(account.bankText ?? "—")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                         if let coupon = account.couponNum, coupon > 0 {
@@ -859,7 +859,7 @@ struct WithdrawLogView: View {
                                     .font(.footnote)
                                 Text("到账金额：¥" + (record.account ?? "—"))
                                     .font(.footnote)
-                                Text((record.realName ?? "") + "　" + (record.bankName ?? "") + "　" + (record.cardNo ?? ""))
+                                Text(accountLine(record))
                                     .font(.footnote)
                                     .foregroundColor(.secondary)
                                 if let reason = record.reason, !reason.isEmpty {
@@ -915,6 +915,14 @@ struct WithdrawLogView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
         .refreshable { await load() }
+    }
+
+    /// 提现账户行：姓名 + 开户行 + 卡号，缺失的段直接省掉。
+    private func accountLine(_ record: KsWithdrawRecord) -> String {
+        [record.realName, record.bankName, record.cardNo]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: "　")
     }
 
     private func load() async {
@@ -1145,7 +1153,7 @@ struct StoreView: View {
                         .font(.headline)
                     detailRow("店铺 ID", store.storeId ?? "—")
                     detailRow("默认佣金差", store.brokerage.map { "\($0) 元" } ?? "—")
-                    detailRow("自动加价", store.autoAdded ? "已开启" : "未开启")
+                    detailRow("自动加价", (store.autoAdded ?? false) ? "已开启" : "未开启")
                     if let link = store.shareURL, let url = URL(string: link) {
                         Link("进入商城", destination: url)
                             .font(.subheadline)
@@ -1185,7 +1193,7 @@ struct StoreView: View {
         errorMessage = nil
         defer { isLoading = false }
         do {
-            store = KsStore(dict: try await KsAPI.myStore())
+            store = KsStore(raw: try await KsAPI.myStore())
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -1196,48 +1204,76 @@ struct StoreView: View {
 @MainActor
 struct StoreShareView: View {
     @EnvironmentObject var appState: AppState
-    var store: KsStore
+    var store: KsStore? = nil
+    @State private var loadedStore: KsStore?
     @State private var posters: [String] = []
     @State private var isGenerating = false
+    @State private var isLoadingStore = false
+    @State private var errorMessage: String?
+
+    private var effectiveStore: KsStore? { store ?? loadedStore }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                Text("店铺分享链接")
-                    .font(.headline)
-                if let link = store.shareURL {
-                    Text(link)
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                    Button("复制链接") {
-                        UIPasteboard.general.string = link
-                        appState.toast("复制成功")
+            if let store = effectiveStore {
+                VStack(alignment: .leading, spacing: 20) {
+                    Text("店铺分享链接")
+                        .font(.headline)
+                    if let link = store.shareURL {
+                        Text(link)
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                        Button("复制链接") {
+                            UIPasteboard.general.string = link
+                            appState.toast("复制成功")
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
-                }
-                Text("店铺海报")
-                    .font(.headline)
-                if posters.isEmpty {
-                    Text("暂无海报")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(Array(posters.enumerated()), id: \.offset) { _, poster in
-                        productImage(urlString: poster, width: 200, height: 320)
+                    Text("店铺海报")
+                        .font(.headline)
+                    if posters.isEmpty {
+                        Text("暂无海报")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(Array(posters.enumerated()), id: \.offset) { _, poster in
+                            productImage(urlString: poster, width: 200, height: 320)
+                        }
                     }
+                    Button(isGenerating ? "生成中…" : "一键生成海报") {
+                        Task { await generatePoster() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isGenerating)
                 }
-                Button(isGenerating ? "生成中…" : "一键生成海报") {
-                    Task { await generatePoster() }
+                .padding()
+            } else if isLoadingStore {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .padding()
+            } else if let errorMessage {
+                ErrorStateView(message: errorMessage) {
+                    Task { await loadStore() }
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(isGenerating)
+                .padding()
             }
-            .padding()
         }
         .navigationTitle("店铺分享")
         .navigationBarTitleDisplayMode(.inline)
         .task {
             posters = (appState.auth.userInfo?["store_poster"] as? [Any] ?? []).compactMap { anyString($0) }
+            if store == nil { await loadStore() }
+        }
+    }
+
+    private func loadStore() async {
+        isLoadingStore = true
+        errorMessage = nil
+        defer { isLoadingStore = false }
+        do {
+            loadedStore = KsStore(raw: try await KsAPI.myStore())
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -1261,68 +1297,101 @@ struct StoreShareView: View {
 @MainActor
 struct RecruitView: View {
     @EnvironmentObject var appState: AppState
-    var store: KsStore
+    var store: KsStore? = nil
+    @State private var loadedStore: KsStore?
     @State private var brokerageText = ""
     @State private var posters: [String] = []
     @State private var isGenerating = false
     @State private var isSaving = false
+    @State private var isLoadingStore = false
+    @State private var errorMessage: String?
+
+    private var effectiveStore: KsStore? { store ?? loadedStore }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                Text("邀请链接")
-                    .font(.headline)
-                if let link = store.inviteURL {
-                    Text(link)
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                    Button("复制链接") {
-                        UIPasteboard.general.string = link
-                        appState.toast("复制成功")
+            if let store = effectiveStore {
+                VStack(alignment: .leading, spacing: 20) {
+                    Text("邀请链接")
+                        .font(.headline)
+                    if let link = store.inviteURL {
+                        Text(link)
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                        Button("复制链接") {
+                            UIPasteboard.general.string = link
+                            appState.toast("复制成功")
+                        }
+                        .buttonStyle(.bordered)
+                        Button("复制抖音口令链接") {
+                            UIPasteboard.general.string = "https://ym6.ksjhaoka.com/invite/?s=" + (store.storeId ?? "")
+                            appState.toast("复制成功")
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
-                    Button("复制抖音口令链接") {
-                        UIPasteboard.general.string = "https://ym6.ksjhaoka.com/invite/?s=" + (store.storeId ?? "")
-                        appState.toast("复制成功")
+                    Text("默认佣金差")
+                        .font(.headline)
+                    HStack {
+                        TextField("佣金差（0–50 整数）", text: $brokerageText)
+                            .keyboardType(.numberPad)
+                            .textFieldStyle(.roundedBorder)
+                        Button(isSaving ? "保存中…" : "保存") {
+                            Task { await saveBrokerage() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isSaving)
                     }
-                    .buttonStyle(.bordered)
-                }
-                Text("默认佣金差")
-                    .font(.headline)
-                HStack {
-                    TextField("佣金差（0–50 整数）", text: $brokerageText)
-                        .keyboardType(.numberPad)
-                        .textFieldStyle(.roundedBorder)
-                    Button(isSaving ? "保存中…" : "保存") {
-                        Task { await saveBrokerage() }
+                    Text("招募海报")
+                        .font(.headline)
+                    if posters.isEmpty {
+                        Text("暂无海报")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(Array(posters.enumerated()), id: \.offset) { _, poster in
+                            productImage(urlString: poster, width: 200, height: 320)
+                        }
+                    }
+                    Button(isGenerating ? "生成中…" : "一键生成海报") {
+                        Task { await generatePoster() }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(isSaving)
+                    .disabled(isGenerating)
                 }
-                Text("招募海报")
-                    .font(.headline)
-                if posters.isEmpty {
-                    Text("暂无海报")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(Array(posters.enumerated()), id: \.offset) { _, poster in
-                        productImage(urlString: poster, width: 200, height: 320)
-                    }
+                .padding()
+            } else if isLoadingStore {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .padding()
+            } else if let errorMessage {
+                ErrorStateView(message: errorMessage) {
+                    Task { await loadStore() }
                 }
-                Button(isGenerating ? "生成中…" : "一键生成海报") {
-                    Task { await generatePoster() }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(isGenerating)
+                .padding()
             }
-            .padding()
         }
         .navigationTitle("邀请代理")
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            brokerageText = store.brokerage.map(String.init) ?? ""
+            if let store = effectiveStore {
+                brokerageText = store.brokerage.map(String.init) ?? ""
+            }
             posters = (appState.auth.userInfo?["poster"] as? [Any] ?? []).compactMap { anyString($0) }
+            if store == nil { await loadStore() }
+        }
+        .onChange(of: loadedStore?.brokerage) { newValue in
+            if let newValue { brokerageText = String(newValue) }
+        }
+    }
+
+    private func loadStore() async {
+        isLoadingStore = true
+        errorMessage = nil
+        defer { isLoadingStore = false }
+        do {
+            loadedStore = KsStore(raw: try await KsAPI.myStore())
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -1372,7 +1441,7 @@ struct GoodsDetailView: View {
                 if let img = product.mainImage {
                     productImage(urlString: img, width: 120, height: 120)
                 }
-                Text(product.shortName)
+                Text(product.shortName ?? product.name ?? "—")
                     .font(.headline)
                 if let commission = product.commission {
                     Text("结算规则：" + stripHTML(commission))
